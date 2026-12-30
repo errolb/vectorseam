@@ -1,3 +1,8 @@
+## Note on Implementation
+
+I am not a software developer—I conceptualized the `(v, s, n)` architecture, physical feedback loops, and system constraints, and developed the formal RFC, Python reference implementation, and unit tests through iterative sessions with Google Gemini. Feedback from systems engineers and researchers on where the math or implementation can be tightened is very welcome.
+
+
 # VectorSeam (`v`, `s`, `n`)
 
 **Where geometry meets perception.**  
