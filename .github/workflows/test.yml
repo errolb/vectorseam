@@ -1,0 +1,38 @@
+name: VectorSeam CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package in editable mode
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Run VectorSeam RFC-0001 unit tests
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: Smoke test vectorseam-bench CLI
+        run: |
+          vectorseam-bench --ticks 20 --trajectories 16 --thermal-feedback --t-knee 28.0 --t-crit 42.0 --cooling-rate 0.05 --e-write 0.45 --e-render 1.80 --format markdown
+          vectorseam-bench --ticks 20 --trajectories 16 --format csv

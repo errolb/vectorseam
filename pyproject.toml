@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vectorseam"
+version = "1.0.0"
+description = "Energy-coupled, zero-write spatial state resolution protocol (v, s, n) with closed-loop thermal governance and CLI benchmark runner."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Errol Burger" }
+]
+
+[project.scripts]
+vectorseam-bench = "vectorseam.bench:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
