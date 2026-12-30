@@ -48,3 +48,8 @@ Or install in editable mode (`pip install -e .`) and invoke `vectorseam-bench` d
 * `.github/workflows/test.yml` — Continuous integration workflow running the unit test suite across Python 3.10–3.13 on push and pull requests.
 * `.gitignore` — Standard Python, build artifact, virtual environment, and secret exclusions.
 * `LICENSE` — MIT License.
+## Open Handoff & Hardware Tracks (MIT License)
+
+My focus is strictly on systems architecture and protocol design—I do not plan to manufacture hardware or lead ongoing maintenance. All specifications, RFCs (including `RFC-0004` for the zero-pixel stacked RGB E-Ink optical observer), and Python reference models in this repository are released under the **MIT License** as an open architectural handoff.
+
+Optical engineers, embedded builders, quantum researchers, and students are actively encouraged to fork this repository, run benchtop experiments, critique the physics, or build commercial and open-source hardware directly from these specs.
