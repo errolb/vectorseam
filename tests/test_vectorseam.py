@@ -1,5 +1,6 @@
 import csv
 import io
+import math
 import unittest
 from contextlib import redirect_stdout
 from vectorseam import (
@@ -29,6 +30,8 @@ class TestVectorSeamSuite(unittest.TestCase):
             delta_phi_max=0.15,
             n_min=1,
             n_max=8,
+            voxel_max_depth=6,
+            voxel_bytes=16,
         )
         self.space = VectorSpace(self.cfg)
         self.lam = 0.5  # tau_on = 0.35, tau_off = 0.28, n(0.5) = 4
@@ -168,10 +171,21 @@ class TestVectorSeamSuite(unittest.TestCase):
         self.assertLess(rows[0].saved_energy_mj, rows[1].saved_energy_mj)
         self.assertLess(rows[1].saved_energy_mj, rows[2].saved_energy_mj)
 
+        self.assertGreater(rows[0].mean_voxel_depth, rows[2].mean_voxel_depth)
+        self.assertGreater(rows[0].total_sparse_voxels, rows[2].total_sparse_voxels)
+        self.assertLess(rows[0].total_sparse_voxels, rows[0].total_dense_voxels)
+        self.assertEqual(
+            rows[0].voxel_bytes_saved,
+            rows[0].dense_voxel_bytes - rows[0].sparse_voxel_bytes,
+        )
+
         md = format_markdown(rows)
         md_lines = md.splitlines()
         self.assertEqual(len(md_lines), 5)
         self.assertTrue(md_lines[0].startswith("| lambda_base |"))
+        self.assertIn("Mean LOD", md_lines[0])
+        self.assertIn("Sparse Vox", md_lines[0])
+        self.assertIn("Vox Saved (B)", md_lines[0])
 
         buf_csv = io.StringIO()
         with redirect_stdout(buf_csv):
@@ -186,6 +200,8 @@ class TestVectorSeamSuite(unittest.TestCase):
                     "--cooling-rate", "0.001",
                     "--e-write", "15.0",
                     "--e-render", "60.0",
+                    "--voxel-depth", "5",
+                    "--voxel-bytes", "8",
                     "--format", "csv",
                 ]
             )
@@ -197,6 +213,142 @@ class TestVectorSeamSuite(unittest.TestCase):
         self.assertEqual(float(row_zero["lambda_base"]), 0.0)
         self.assertGreater(float(row_zero["lambda_eff"]), 0.0)
         self.assertGreater(float(row_zero["peak_temp_c"]), 22.05)
+        d_max = 5
+        voxel_bytes = 8
+        dense = int(row_zero["total_dense_voxels"])
+        sparse = int(row_zero["total_sparse_voxels"])
+        self.assertEqual(dense, int(row_zero["total_observed"]) * (8 ** d_max))
+        self.assertLess(sparse, dense)
+        self.assertEqual(int(row_zero["sparse_voxel_bytes"]), sparse * voxel_bytes)
+        self.assertEqual(int(row_zero["dense_voxel_bytes"]), dense * voxel_bytes)
+        self.assertEqual(int(row_zero["voxel_bytes_saved"]), (dense - sparse) * voxel_bytes)
+
+    def test_zero_voxel_allocation_outside_observer_gates(self):
+        """Trajectories outside the observer gate allocate 0 voxels and leave no residual cells."""
+        d_max = self.cfg.voxel_max_depth
+        full_cells = 8 ** d_max
+
+        active = self.space.tick(
+            {
+                "outside": ([0.10, 0.0], [1.0, 0.0]),
+                "deadband": ([0.30, 0.0], [1.0, 0.0]),
+                "dark_gate": ([1.0, 0.0], [0.0, 0.0]),
+            },
+            lam=self.lam,
+        )
+        self.assertEqual(len(active), 0)
+        self.assertEqual(len(self.space), 0)
+        rec = self.space.telemetry.records[-1]
+        self.assertEqual(rec.sparse_voxel_count, 0)
+        self.assertEqual(rec.sparse_voxel_bytes, 0)
+        self.assertEqual(rec.mean_voxel_depth, 0.0)
+        self.assertEqual(rec.dense_voxel_count, 3 * full_cells)
+        self.assertEqual(rec.dense_voxel_bytes, rec.dense_voxel_count * self.cfg.voxel_bytes)
+        summary = self.space.telemetry.summary()
+        self.assertEqual(summary["total_sparse_voxels"], 0)
+        self.assertEqual(summary["voxel_bytes_saved"], summary["total_dense_voxel_bytes"])
+
+        active = self.space.tick({"focal": ([0.90, 0.0], [1.0, 0.0])}, lam=self.lam)
+        self.assertGreater(active["focal"].voxel_count, 0)
+        active = self.space.tick({"focal": ([0.10, 0.0], [1.0, 0.0])}, lam=self.lam)
+        self.assertNotIn("focal", active)
+        cleared = self.space.telemetry.records[-1]
+        self.assertEqual(cleared.sparse_voxel_count, 0)
+        self.assertEqual(cleared.mean_voxel_depth, 0.0)
+
+        crowded = {
+            f"seam_{i}": ([0.40 + i * 0.05, 0.0], [1.0, 0.0])
+            for i in range(6)
+        }
+        active = self.space.tick(crowded, lam=self.lam)
+        self.assertEqual(len(active), 4)
+        sheared = self.space.telemetry.records[-1]
+        self.assertEqual(sheared.sparse_voxel_count, sum(st.voxel_count for st in active.values()))
+        self.assertEqual(sheared.dense_voxel_count, 6 * full_cells)
+        self.assertLess(sheared.sparse_voxel_count, sheared.dense_voxel_count)
+
+    def test_phi_coupled_voxel_lod_scaling(self):
+        """Octree depth and cell count scale directly with observer fidelity Phi."""
+        d_max = self.cfg.voxel_max_depth
+        depths = []
+        counts = []
+        for _ in range(8):
+            active = self.space.tick({"focal": ([0.80, 0.0], [1.0, 0.0])}, lam=0.0)
+            seam = active["focal"]
+            expected = _expected_voxel_depth(seam.phi, d_max)
+            self.assertEqual(seam.voxel_depth, expected)
+            self.assertEqual(seam.voxel_count, 8 ** expected)
+            self.assertGreaterEqual(seam.voxel_depth, 1)
+            depths.append(seam.voxel_depth)
+            counts.append(seam.voxel_count)
+            rec = self.space.telemetry.records[-1]
+            self.assertEqual(rec.sparse_voxel_count, seam.voxel_count)
+            self.assertEqual(rec.dense_voxel_count, 8 ** d_max)
+            self.assertAlmostEqual(rec.mean_voxel_depth, float(seam.voxel_depth), places=6)
+
+        self.assertLess(depths[0], depths[-1])
+        self.assertLess(counts[0], counts[-1])
+        for earlier, later in zip(depths, depths[1:]):
+            self.assertLessEqual(earlier, later)
+        self.assertEqual(depths[-1], d_max)
+        self.assertEqual(counts[-1], 8 ** d_max)
+
+        ceiling = VectorSpace(self.cfg)
+        dark = ceiling.tick({"focal": ([0.95, 0.0], [1.0, 0.0])}, lam=1.0)
+        dark_depth = _expected_voxel_depth(dark["focal"].phi, d_max)
+        self.assertAlmostEqual(dark["focal"].phi, self.cfg.phi_min, places=6)
+        self.assertEqual(dark["focal"].voxel_depth, dark_depth)
+        self.assertEqual(dark["focal"].voxel_count, 8 ** dark_depth)
+        self.assertLess(dark["focal"].voxel_depth, depths[-1])
+        self.assertLess(dark["focal"].voxel_count, counts[-1])
+
+    def test_thermal_throttling_reduces_voxel_resolution(self):
+        """When ThermalGovernor raises lambda_eff, voxel octree depth and cell count fall."""
+        e_cfg = EnergyModelConfig(e_write_mj=0.01, e_render_mj=0.01, thermal_deg_c_per_j=10.0)
+        t_cfg = ThermalGovernorConfig(
+            enabled=True,
+            t_ambient_c=22.0,
+            t_knee_c=23.0,
+            t_crit_c=33.0,
+            cooling_rate=0.0,
+            alpha=1.0,
+        )
+        vs = VectorSpace(self.cfg, energy_config=e_cfg, thermal_config=t_cfg)
+        obs = {"focal": ([0.95, 0.0], [1.0, 0.0])}
+
+        for _ in range(10):
+            vs.tick(obs, lam=0.0, dt=1.0)
+
+        crystallized = vs.active_seams["focal"]
+        self.assertAlmostEqual(vs.telemetry.records[-1].lam, 0.0, places=6)
+        self.assertAlmostEqual(crystallized.phi, 1.0, places=6)
+        self.assertEqual(crystallized.voxel_depth, self.cfg.voxel_max_depth)
+        self.assertEqual(crystallized.voxel_count, 8 ** self.cfg.voxel_max_depth)
+        cool_depth = crystallized.voxel_depth
+        cool_count = crystallized.voxel_count
+
+        e_cfg.e_write_mj = 250.0
+        e_cfg.e_render_mj = 750.0
+        for _ in range(10):
+            vs.tick(obs, lam=0.0, dt=1.0)
+
+        throttled = vs.active_seams["focal"]
+        last = vs.telemetry.records[-1]
+        self.assertGreater(last.temperature_c, t_cfg.t_knee_c)
+        self.assertGreater(last.lam, 0.5)
+        self.assertLess(throttled.voxel_depth, cool_depth)
+        self.assertLess(throttled.voxel_count, cool_count)
+        self.assertEqual(throttled.voxel_depth, _expected_voxel_depth(throttled.phi, self.cfg.voxel_max_depth))
+        self.assertEqual(throttled.voxel_count, 8 ** throttled.voxel_depth)
+        self.assertLess(last.sparse_voxel_count, cool_count)
+        self.assertLess(throttled.phi, 1.0)
+
+
+def _expected_voxel_depth(phi: float, d_max: int) -> int:
+    """RFC-0001 octree depth: 0 at Phi <= 0, else ceil(Phi * d_max) clamped to 1..d_max."""
+    if phi <= 0.0 or d_max <= 0:
+        return 0
+    return max(1, min(d_max, math.ceil(phi * d_max)))
 
 
 if __name__ == "__main__":

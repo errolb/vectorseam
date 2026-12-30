@@ -1,4 +1,11 @@
-from .core import VectorSeamConfig, SeamState, SeamResolver, VectorSpace
+from .core import (
+    VectorSeamConfig,
+    SeamState,
+    SeamResolver,
+    VectorSpace,
+    voxel_lod_depth,
+    voxel_cell_count,
+)
 from .telemetry import (
     EnergyModelConfig,
     ThermalGovernorConfig,
@@ -13,6 +20,8 @@ __all__ = [
     "SeamState",
     "SeamResolver",
     "VectorSpace",
+    "voxel_lod_depth",
+    "voxel_cell_count",
     "EnergyModelConfig",
     "ThermalGovernorConfig",
     "ThermalGovernor",

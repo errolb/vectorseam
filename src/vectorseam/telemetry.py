@@ -23,7 +23,7 @@ class ThermalGovernor:
     """
     Closed-loop thermal feedback controller (RFC-0001 Section 7).
     Accumulates heat from active VectorSeam dissipation and pushes effective lambda upward
-    to throttle spatial capacity (n), birth threshold (tau_on), and fidelity (Phi).
+    to throttle spatial capacity (n), birth threshold (tau_on), fidelity (Phi), and voxel LOD.
     """
 
     def __init__(
@@ -83,6 +83,11 @@ class TickTelemetry:
     savings_ratio: float
     thermal_avoided_deg_c: float
     temperature_c: float
+    sparse_voxel_count: int = 0       # Crystallized cells only (pruned trajectories contribute 0)
+    dense_voxel_count: int = 0        # Baseline if every observed trajectory were stored at full depth
+    mean_voxel_depth: float = 0.0     # Mean octree LOD over active Seams (0 when none)
+    sparse_voxel_bytes: int = 0
+    dense_voxel_bytes: int = 0
 
 
 @dataclass
@@ -99,6 +104,11 @@ class TelemetryLog:
         capacity_n: int,
         base_lam: float | None = None,
         temperature_c: float = 22.0,
+        sparse_voxel_count: int = 0,
+        dense_voxel_count: int = 0,
+        mean_voxel_depth: float = 0.0,
+        sparse_voxel_bytes: int = 0,
+        dense_voxel_bytes: int = 0,
     ) -> TickTelemetry:
         active_count = len(active_phis)
         pruned_count = max(0, observed_count - active_count)
@@ -132,6 +142,11 @@ class TelemetryLog:
             savings_ratio=savings_ratio,
             thermal_avoided_deg_c=thermal_avoided,
             temperature_c=temperature_c,
+            sparse_voxel_count=sparse_voxel_count,
+            dense_voxel_count=dense_voxel_count,
+            mean_voxel_depth=mean_voxel_depth,
+            sparse_voxel_bytes=sparse_voxel_bytes,
+            dense_voxel_bytes=dense_voxel_bytes,
         )
         self.records.append(entry)
         return entry
@@ -153,6 +168,26 @@ class TelemetryLog:
         return sum(r.thermal_avoided_deg_c for r in self.records)
 
     @property
+    def total_sparse_voxels(self) -> int:
+        return sum(r.sparse_voxel_count for r in self.records)
+
+    @property
+    def total_dense_voxels(self) -> int:
+        return sum(r.dense_voxel_count for r in self.records)
+
+    @property
+    def total_sparse_voxel_bytes(self) -> int:
+        return sum(r.sparse_voxel_bytes for r in self.records)
+
+    @property
+    def total_dense_voxel_bytes(self) -> int:
+        return sum(r.dense_voxel_bytes for r in self.records)
+
+    @property
+    def voxel_bytes_saved(self) -> int:
+        return self.total_dense_voxel_bytes - self.total_sparse_voxel_bytes
+
+    @property
     def cumulative_savings_ratio(self) -> float:
         base = self.total_baseline_energy_mj
         return (self.total_saved_energy_mj / base) if base > 0.0 else 0.0
@@ -171,4 +206,9 @@ class TelemetryLog:
             "total_thermal_avoided_deg_c": round(self.total_thermal_avoided_deg_c, 6),
             "peak_temperature_c": round(peak_temp, 6),
             "final_effective_lambda": round(final_lam, 6),
+            "total_sparse_voxels": self.total_sparse_voxels,
+            "total_dense_voxels": self.total_dense_voxels,
+            "total_sparse_voxel_bytes": self.total_sparse_voxel_bytes,
+            "total_dense_voxel_bytes": self.total_dense_voxel_bytes,
+            "voxel_bytes_saved": self.voxel_bytes_saved,
         }

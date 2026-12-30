@@ -34,6 +34,12 @@ class BenchmarkRow:
     savings_pct: float
     thermal_avoided_deg_c: float
     peak_temp_c: float
+    mean_voxel_depth: float
+    total_sparse_voxels: int
+    total_dense_voxels: int
+    sparse_voxel_bytes: int
+    dense_voxel_bytes: int
+    voxel_bytes_saved: int
 
 
 def generate_synthetic_workload(
@@ -109,6 +115,16 @@ def run_lambda_sweep(
         sav_pct = (100.0 * sav_mj / base_mj) if base_mj > 0.0 else 0.0
         therm_c = space.telemetry.total_thermal_avoided_deg_c
         peak_temp = max((r.temperature_c for r in records), default=t_cfg.t_ambient_c)
+        active_samples = sum(r.active_count for r in records)
+        mean_lod = (
+            sum(r.mean_voxel_depth * r.active_count for r in records) / active_samples
+            if active_samples
+            else 0.0
+        )
+        total_sparse = space.telemetry.total_sparse_voxels
+        total_dense = space.telemetry.total_dense_voxels
+        sparse_bytes = space.telemetry.total_sparse_voxel_bytes
+        dense_bytes = space.telemetry.total_dense_voxel_bytes
 
         rows.append(
             BenchmarkRow(
@@ -130,6 +146,12 @@ def run_lambda_sweep(
                 savings_pct=sav_pct,
                 thermal_avoided_deg_c=therm_c,
                 peak_temp_c=peak_temp,
+                mean_voxel_depth=mean_lod,
+                total_sparse_voxels=total_sparse,
+                total_dense_voxels=total_dense,
+                sparse_voxel_bytes=sparse_bytes,
+                dense_voxel_bytes=dense_bytes,
+                voxel_bytes_saved=dense_bytes - sparse_bytes,
             )
         )
     return rows
@@ -151,6 +173,10 @@ def format_markdown(rows: Iterable[BenchmarkRow]) -> str:
         "Saved (mJ)",
         "Savings (%)",
         "Peak Temp (C)",
+        "Mean LOD",
+        "Sparse Vox",
+        "Dense Vox",
+        "Vox Saved (B)",
     ]
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -172,6 +198,10 @@ def format_markdown(rows: Iterable[BenchmarkRow]) -> str:
             f"{r.saved_energy_mj:.2f}",
             f"{r.savings_pct:.1f}%",
             f"{r.peak_temp_c:.2f}",
+            f"{r.mean_voxel_depth:.2f}",
+            f"{r.total_sparse_voxels}",
+            f"{r.total_dense_voxels}",
+            f"{r.voxel_bytes_saved}",
         ]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
@@ -200,6 +230,12 @@ def format_csv(rows: Iterable[BenchmarkRow]) -> str:
             "savings_pct",
             "thermal_avoided_deg_c",
             "peak_temp_c",
+            "mean_voxel_depth",
+            "total_sparse_voxels",
+            "total_dense_voxels",
+            "sparse_voxel_bytes",
+            "dense_voxel_bytes",
+            "voxel_bytes_saved",
         ]
     )
     for r in rows:
@@ -223,6 +259,12 @@ def format_csv(rows: Iterable[BenchmarkRow]) -> str:
                 f"{r.savings_pct:.4f}",
                 f"{r.thermal_avoided_deg_c:.6f}",
                 f"{r.peak_temp_c:.4f}",
+                f"{r.mean_voxel_depth:.6f}",
+                r.total_sparse_voxels,
+                r.total_dense_voxels,
+                r.sparse_voxel_bytes,
+                r.dense_voxel_bytes,
+                r.voxel_bytes_saved,
             ]
         )
     return buf.getvalue().rstrip("\n")
@@ -238,7 +280,10 @@ def parse_lambdas(raw: str) -> List[float]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="vectorseam-bench",
-        description="Run multi-tick VectorSeam thermal and energy benchmark sweeps across lambda profiles.",
+        description=(
+            "Run multi-tick VectorSeam thermal, energy, and sparse-voxel benchmark sweeps "
+            "across lambda profiles."
+        ),
     )
     parser.add_argument(
         "--lambdas",
@@ -291,6 +336,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Full-fidelity (Phi=1.0) render energy cost per Seam per tick in mJ (default: 1.80)",
     )
     parser.add_argument(
+        "--voxel-depth",
+        type=int,
+        default=6,
+        help="Full-fidelity octree depth d_max; active LOD is ceil(Phi * d_max) (default: 6)",
+    )
+    parser.add_argument(
+        "--voxel-bytes",
+        type=int,
+        default=16,
+        help="Bytes per quantized voxel cell, used for sparse vs dense memory (default: 16)",
+    )
+    parser.add_argument(
         "--format",
         choices=("markdown", "csv"),
         default="markdown",
@@ -300,6 +357,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.t_crit < args.t_knee:
         parser.error("--t-crit must be greater than or equal to --t-knee")
+    if args.voxel_depth < 1:
+        parser.error("--voxel-depth must be >= 1")
+    if args.voxel_bytes < 1:
+        parser.error("--voxel-bytes must be >= 1")
 
     e_cfg = EnergyModelConfig(
         e_write_mj=args.e_write,
@@ -317,6 +378,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         trajectories=args.trajectories,
         dt=args.dt,
         seed=args.seed,
+        config=VectorSeamConfig(
+            voxel_max_depth=args.voxel_depth,
+            voxel_bytes=args.voxel_bytes,
+        ),
         energy_config=e_cfg,
         thermal_config=t_cfg,
     )

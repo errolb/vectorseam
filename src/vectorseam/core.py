@@ -24,6 +24,8 @@ class VectorSeamConfig:
     delta_phi_max: float = 0.15  # Max fidelity change per tick
     n_min: int = 1               # Minimum focal Seam slot at lambda = 1.0
     n_max: int = 16              # Maximum active Seams in VectorSpace at lambda = 0.0
+    voxel_max_depth: int = 6     # Octree depth at Phi = 1.0; depth 0 allocates no cells
+    voxel_bytes: int = 16        # Memory footprint of one quantized voxel cell (bytes)
 
 
 @dataclass
@@ -35,6 +37,34 @@ class SeamState:
     persistence: float
     phi: float
     active: bool
+    voxel_depth: int = 0         # Sparse octree subdivision depth (0 => no cells)
+    voxel_count: int = 0         # Quantized 3D cells allocated for this Seam
+
+
+def voxel_lod_depth(phi: float, max_depth: int) -> int:
+    """Octree subdivision depth coupled directly to observer fidelity Phi.
+
+    Pruned trajectories and Phi <= 0 allocate depth 0 (zero-write amnesia).
+    Active Seams map Phi in (0, 1] onto depths 1..max_depth via ceil(Phi * max_depth).
+    """
+    if phi <= 0.0 or max_depth <= 0:
+        return 0
+    depth = int(math.ceil(phi * max_depth))
+    if depth < 1:
+        return 1
+    if depth > max_depth:
+        return max_depth
+    return depth
+
+
+def voxel_cell_count(depth: int) -> int:
+    """Quantized 3D voxel cells in one seam octree at ``depth``.
+
+    Depth 0 allocates nothing. Depth d allocates 8^d leaves.
+    """
+    if depth <= 0:
+        return 0
+    return 8 ** depth
 
 
 def inner_product(v: Sequence[float], s: Sequence[float]) -> float:
@@ -79,12 +109,23 @@ class SeamResolver:
         )
         return prev_phi + step_delta
 
+    def crystallize_voxels(self, phi: float, active: bool) -> Tuple[int, int]:
+        """Return (octree depth, cell count) for a trajectory at this fidelity.
+
+        Inactive trajectories — those outside the observer gate — allocate 0 voxels.
+        """
+        if not active:
+            return 0, 0
+        depth = voxel_lod_depth(phi, self.cfg.voxel_max_depth)
+        return depth, voxel_cell_count(depth)
+
 
 class VectorSpace:
     """
     Active VectorSpace registry (V_t).
     Enforces zero-write amnesia for pruned trajectories, bounded capacity |V_t| <= n(lambda_eff),
-    closed-loop thermal feedback throttling, and per-tick thermal/energy telemetry logging.
+    sparse voxel crystallization scaled by Phi, closed-loop thermal feedback throttling,
+    and per-tick thermal/energy/voxel telemetry logging.
     """
 
     def __init__(
@@ -149,11 +190,13 @@ class VectorSpace:
                 persistence = collision if active else 0.0
 
             if not active:
+                # Zero-write amnesia: trajectories outside the observer gate allocate no seam and no voxels.
                 continue
 
             prev_phi = prev.phi if prev is not None else 0.0
             target_phi = self.resolver.resolve_target_phi(collision, eff_lam)
             new_phi = self.resolver.step_phi(prev_phi, target_phi)
+            voxel_depth, voxel_count = self.resolver.crystallize_voxels(new_phi, active=True)
 
             candidates.append(
                 SeamState(
@@ -164,6 +207,8 @@ class VectorSpace:
                     persistence=persistence,
                     phi=new_phi,
                     active=True,
+                    voxel_depth=voxel_depth,
+                    voxel_count=voxel_count,
                 )
             )
 
@@ -179,6 +224,7 @@ class VectorSpace:
 
             target_phi = self.resolver.resolve_target_phi(decayed_persistence, eff_lam)
             new_phi = self.resolver.step_phi(prev.phi, target_phi)
+            voxel_depth, voxel_count = self.resolver.crystallize_voxels(new_phi, active=True)
             candidates.append(
                 SeamState(
                     seam_id=seam_id,
@@ -188,6 +234,8 @@ class VectorSpace:
                     persistence=decayed_persistence,
                     phi=new_phi,
                     active=True,
+                    voxel_depth=voxel_depth,
+                    voxel_count=voxel_count,
                 )
             )
 
@@ -198,6 +246,14 @@ class VectorSpace:
 
         observed_total = len(seen_ids | set(self._seams.keys()))
         active_phis = [st.phi for st in retained]
+        sparse_voxel_count = sum(st.voxel_count for st in retained)
+        mean_voxel_depth = (
+            sum(st.voxel_depth for st in retained) / len(retained) if retained else 0.0
+        )
+        # Dense baseline materializes every observed trajectory at full octree depth.
+        full_cells = voxel_cell_count(self.cfg.voxel_max_depth)
+        dense_voxel_count = observed_total * full_cells
+        voxel_bytes = self.cfg.voxel_bytes
         actual_energy_mj = (
             len(active_phis) * self.telemetry.energy_cfg.e_write_mj
             + sum(active_phis) * self.telemetry.energy_cfg.e_render_mj
@@ -212,6 +268,11 @@ class VectorSpace:
             active_phis=active_phis,
             capacity_n=max_n,
             temperature_c=temp_c,
+            sparse_voxel_count=sparse_voxel_count,
+            dense_voxel_count=dense_voxel_count,
+            mean_voxel_depth=mean_voxel_depth,
+            sparse_voxel_bytes=sparse_voxel_count * voxel_bytes,
+            dense_voxel_bytes=dense_voxel_count * voxel_bytes,
         )
 
         return self.active_seams
